@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, toRefs, onMounted, onUnmounted, watch } from 'vue'
-import { NPopover, NMenu, MenuOption, NText, NButton, NIcon } from 'naive-ui'
+import { NPopover, NMenu, NText, NButton, NIcon } from 'naive-ui'
+import type { MenuOption } from 'naive-ui'
 import { CaretLeft, CaretRight } from '@vicons/fa'
 // @ts-ignore
 import getCaretCoordinates from 'textarea-caret'
@@ -8,7 +9,9 @@ import emojiRegex from 'emoji-regex'
 import {
   process,
   changePage,
-  selectCandidateOnCurrentPage
+  selectCandidateOnCurrentPage,
+  setIME,
+  setOption
 } from '../workerAPI'
 import {
   text,
@@ -33,6 +36,15 @@ const {
   debugMode
 } = toRefs(props)
 
+const DEFAULT_SCHEMA_ID = 'luna_pinyin'
+const ASCII_MODE = 'ascii_mode'
+const FULL_SHAPE = 'full_shape'
+const EXTENDED_CHARSET = 'extended_charset'
+const ASCII_PUNCT = 'ascii_punct'
+const EMOJI_SUGGESTION = 'emoji_suggestion'
+const FORCE_VERTICAL = 'forceVertical'
+const AUTO_COPY = 'autoCopy'
+
 const mouseX = ref<number>(0)
 const mouseY = ref<number>(0)
 const dragging = ref<boolean>(false)
@@ -50,8 +62,8 @@ const highlighted = ref<number>(0)
 const prevDisabled = ref<boolean>(true)
 const nextDisabled = ref<boolean>(false)
 
-// Call to librime is async so there's a delay from editing=true to showMenu=true
-const editing = ref<boolean>(false)
+const loading = ref<boolean>(false)
+const initialized = ref<boolean>(false)
 const showMenu = ref<boolean>(false)
 const xOverflow = ref<boolean>(false)
 const exclusiveShift = ref<boolean>(false)
@@ -59,67 +71,42 @@ const panelContent = ref<HTMLDivElement | null>(null)
 const listenersBound = ref<boolean>(false)
 const hostMode = ref<boolean>(false)
 
-async function debug (e: KeyboardEvent, rimeKey: string) {
-  editing.value = true
-  await input(rimeKey);
-  (e.target as HTMLElement).focus()
+function resolveTextarea () {
+  return props.getTextarea()
 }
 
-const RIME_KEY_MAP: {[key: string]: string | undefined} = {
-  Escape: 'Escape',
-  F4: 'F4',
-  Backspace: 'BackSpace',
-  Delete: 'Delete',
-  Tab: 'Tab',
-  Enter: 'Return',
-  Home: 'Home',
-  End: 'End',
-  PageUp: 'Page_Up',
-  PageDown: 'Page_Down',
-  Alt: 'Alt_L',
-  ArrowUp: 'Up',
-  ArrowRight: 'Right',
-  ArrowDown: 'Down',
-  ArrowLeft: 'Left',
-  '~': 'asciitilde',
-  '`': 'quoteleft',
-  '!': 'exclam',
-  '@': 'at',
-  '#': 'numbersign',
-  $: 'dollar',
-  '%': 'percent',
-  '^': 'asciicircum',
-  '&': 'ampersand',
-  '*': 'asterisk',
-  '(': 'parenleft',
-  ')': 'parenright',
-  '-': 'minus',
-  _: 'underscore',
-  '+': 'plus',
-  '=': 'equal',
-  '{': 'braceleft',
-  '[': 'bracketleft',
-  '}': 'braceright',
-  ']': 'bracketright',
-  ':': 'colon',
-  ';': 'semicolon',
-  '"': 'quotedbl',
-  "'": 'apostrophe',
-  '|': 'bar',
-  '\\': 'backslash',
-  '<': 'less',
-  ',': 'comma',
-  '>': 'greater',
-  '.': 'period',
-  '?': 'question',
-  '/': 'slash',
-  ' ': 'space'
+async function applyOptions () {
+  for (const [option, box] of Object.entries(basicOptionMap)) {
+    if (option === ASCII_MODE) {
+      box.value = false
+    }
+    await setOption(option, box.value)
+  }
 }
 
-const CONTROL_ALLOWLIST = ['`']
+async function ensureInitialized (schemaId?: string) {
+  if (initialized.value) {
+    return
+  }
+  loading.value = true
+  await setIME(schemaId || props.schemaId || DEFAULT_SCHEMA_ID)
+  await applyOptions()
+  initialized.value = true
+  loading.value = false
+}
 
-function isPrintable (key: string) {
-  return /^[a-z0-9!"#$%&'()*+,./:;<=>?@[\] ^_`{|}~\\-]$/i.test(key)
+async function selectSchema (schemaId?: string) {
+  const target = schemaId || props.schemaId || DEFAULT_SCHEMA_ID
+  loading.value = true
+  await setIME(target)
+  await applyOptions()
+  loading.value = false
+}
+
+async function changeLanguage () {
+  const next = !isEnglish.value
+  await setOption(ASCII_MODE, next)
+  isEnglish.value = next
 }
 
 const regex = emojiRegex()
@@ -173,7 +160,6 @@ async function analyze (result: RIME_RESULT, rimeKey: string) {
     syncOptions(result.updatedOptions)
   }
   if (result.state === 0) { // COMMITTED
-    editing.value = false
     showMenu.value = false
     dragged.value = false
     commitText(result.committed)
@@ -205,10 +191,9 @@ async function analyze (result: RIME_RESULT, rimeKey: string) {
       commitText(result.committed)
     }
   } else { // REJECTED, UNHANDLED
-    editing.value = false
     showMenu.value = false
     if (result.state === 2 && result.updatedSchema) {
-      await selectIME(result.updatedSchema.split('/')[0])
+      await selectSchema(result.updatedSchema.split('/')[0])
     }
     if (result.state === 3 && isPrintable(rimeKey)) {
       insert(rimeKey)
@@ -234,7 +219,12 @@ watch(text, (acNewText, acText) => {
   if (!androidChromium) {
     return
   }
+  const textarea = resolveTextarea()
+  if (!textarea || e.target !== textarea) {
+    return
+  }
   androidChromium = false
+  const acNewText = textarea.value
   if (acText.length + 1 === acNewText.length &&
       acText.substring(0, acStart) === acNewText.substring(0, acStart) &&
       acText.substring(acEnd) === acNewText.substring(acEnd + 1)) {
@@ -244,12 +234,11 @@ watch(text, (acNewText, acText) => {
     }
     text.value = acText
     nextTick(() => {
-      editing.value = true
       textarea.selectionEnd = acStart
       input(acNewText[acStart])
     })
   }
-})
+}
 // end: code specific to Android Chromium
 
 function onKeydown (e: KeyboardEvent) {
@@ -266,6 +255,7 @@ function onKeydown (e: KeyboardEvent) {
     androidChromium = true
     acStart = textarea.selectionStart
     acEnd = textarea.selectionEnd
+    acText = textarea.value
     return
   }
   // end: code specific to Android Chromium
@@ -283,13 +273,10 @@ function onKeydown (e: KeyboardEvent) {
   const hasShift = e.getModifierState('Shift')
   const isShortcut = hasControl || hasMeta || hasAlt || (hasShift && !isPrintableKey)
 
-  // In edit mode, rime handles every keydown;
-  // In non-edit mode, only when the textarea is focused and a printable key is down (w/o modifier) will activate rime.
-  if (!editing.value) {
+  if (!showMenu.value) {
     if (document.activeElement !== textarea || (!isPrintableKey && key !== 'F4')) {
       return
     }
-    // Don't send Control+x, Meta+x, Alt+x to librime, but allow them with Shift
     if (isShortcut && !hasShift && !(hasControl && CONTROL_ALLOWLIST.includes(key))) {
       return
     }
@@ -329,9 +316,8 @@ function onKeydown (e: KeyboardEvent) {
     const box = textarea.getBoundingClientRect()
     const caret: { top: number, left: number, height: number } = getCaretCoordinates(textarea, textarea.selectionStart)
     x.value = box.x + caret.left
-    y.value = isMobile.value ? 8 : box.y + caret.top + caret.height - textarea.scrollTop
+    y.value = isMobile() ? 8 : box.y + caret.top + caret.height - textarea.scrollTop
   }
-  editing.value = true
   e.preventDefault()
   input(rimeKey)
 }
@@ -345,7 +331,7 @@ function onKeyup (e: KeyboardEvent) {
     changeLanguage()
   }
   exclusiveShift.value = false
-  if (editing.value) {
+  if (showMenu.value) {
     input(`{Release+${RIME_KEY_MAP[key] || key}}`)
   }
 }

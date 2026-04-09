@@ -20,7 +20,8 @@ import {
 } from '../util'
 import {
   init,
-  text
+  text,
+  schemaId
 } from '../control'
 import { setMessage } from '../micro-plum'
 
