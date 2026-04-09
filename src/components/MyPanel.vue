@@ -20,10 +20,13 @@ import {
   selectIME,
   syncOptions
 } from '../control'
-import { isMobile, getTextarea } from '../util'
+import { isMobile } from '../util'
 
 const props = defineProps<{
   debugMode?: boolean
+  active?: boolean
+  getTextarea: () => HTMLTextAreaElement | null
+  onCommit?: (committed: string) => void
 }>()
 
 const {
@@ -52,6 +55,9 @@ const editing = ref<boolean>(false)
 const showMenu = ref<boolean>(false)
 const xOverflow = ref<boolean>(false)
 const exclusiveShift = ref<boolean>(false)
+const panelContent = ref<HTMLDivElement | null>(null)
+const listenersBound = ref<boolean>(false)
+const hostMode = ref<boolean>(false)
 
 async function debug (e: KeyboardEvent, rimeKey: string) {
   editing.value = true
@@ -122,20 +128,47 @@ function isEmoji (c: string) {
   return regex.test(c)
 }
 
+function resolveTextarea () {
+  return props.getTextarea()
+}
+
 function insert (toInsert: string) {
-  const textarea = getTextarea()
-  const { selectionStart, selectionEnd } = textarea
-  text.value = text.value.slice(0, selectionStart) + toInsert + text.value.slice(selectionEnd)
-  if (autoCopy.value) {
-    navigator.clipboard.writeText(text.value)
+  const textarea = resolveTextarea()
+  if (!textarea) {
+    return
   }
+  const source = textarea.value
+  const { selectionStart, selectionEnd } = textarea
+  const next = source.slice(0, selectionStart) + toInsert + source.slice(selectionEnd)
+  textarea.value = next
+  if (!hostMode.value) {
+    text.value = next
+  }
+  if (autoCopy.value) {
+    navigator.clipboard.writeText(next)
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }))
   nextTick(() => {
     textarea.selectionEnd = selectionStart + toInsert.length
   })
 }
 
+function commitText (committed: string) {
+  if (!committed) {
+    return
+  }
+  if (props.onCommit) {
+    props.onCommit(committed)
+    return
+  }
+  insert(committed)
+}
+
 async function analyze (result: RIME_RESULT, rimeKey: string) {
-  const textarea = getTextarea()
+  const textarea = resolveTextarea()
+  if (!textarea) {
+    return
+  }
   if (!('updatedSchema' in result) && result.updatedOptions) {
     syncOptions(result.updatedOptions)
   }
@@ -143,7 +176,7 @@ async function analyze (result: RIME_RESULT, rimeKey: string) {
     editing.value = false
     showMenu.value = false
     dragged.value = false
-    insert(result.committed)
+    commitText(result.committed)
   } else if (result.state === 1) { // ACCEPTED
     preEditHead.value = result.head
     preEditBody.value = result.body
@@ -163,13 +196,13 @@ async function analyze (result: RIME_RESULT, rimeKey: string) {
       xOverflow.value = false
     }
     nextTick(() => {
-      const panelWidth = document.querySelector('.n-popover')!.getBoundingClientRect().width
+      const panelWidth = panelContent.value?.getBoundingClientRect().width || 0
       if (panelWidth > textarea.getBoundingClientRect().width) {
         xOverflow.value = true
       }
     })
     if (result.committed) {
-      insert(result.committed)
+      commitText(result.committed)
     }
   } else { // REJECTED, UNHANDLED
     editing.value = false
@@ -195,6 +228,9 @@ let acStart = 0
 let acEnd = 0
 
 watch(text, (acNewText, acText) => {
+  if (hostMode.value) {
+    return
+  }
   if (!androidChromium) {
     return
   }
@@ -202,7 +238,10 @@ watch(text, (acNewText, acText) => {
   if (acText.length + 1 === acNewText.length &&
       acText.substring(0, acStart) === acNewText.substring(0, acStart) &&
       acText.substring(acEnd) === acNewText.substring(acEnd + 1)) {
-    const textarea = getTextarea()
+    const textarea = resolveTextarea()
+    if (!textarea) {
+      return
+    }
     text.value = acText
     nextTick(() => {
       editing.value = true
@@ -214,11 +253,14 @@ watch(text, (acNewText, acText) => {
 // end: code specific to Android Chromium
 
 function onKeydown (e: KeyboardEvent) {
-  if (debugMode.value || loading.value) {
+  if (props.active === false || debugMode.value || loading.value) {
     return
   }
   const { code, key } = e
-  const textarea = getTextarea()
+  const textarea = resolveTextarea()
+  if (!textarea) {
+    return
+  }
   // begin: code specific to Android Chromium
   if (key === 'Unidentified') {
     androidChromium = true
@@ -295,7 +337,7 @@ function onKeydown (e: KeyboardEvent) {
 }
 
 function onKeyup (e: KeyboardEvent) {
-  if (debugMode.value || loading.value) {
+  if (props.active === false || debugMode.value || loading.value) {
     return
   }
   const { key } = e
@@ -322,22 +364,23 @@ function singleTouch (e: TouchEvent) {
   return e.touches.length === 1 ? e.touches[0] : undefined
 }
 
-function handleDown (clientX: number, clientY: number) {
+function handleDown (clientX: number, clientY: number, panelLeft: number) {
   mouseX.value = clientX
   mouseY.value = clientY
-  // As flip is turned on, update x to actual position to avoid layout shift on click
-  const panel = document.querySelector('.n-popover')!
-  x.value = panel.getBoundingClientRect().left
+  x.value = panelLeft
   dragging.value = true
 }
 
 function onMousedown (e: MouseEvent) {
-  handleDown(e.clientX, e.clientY)
+  handleDown(e.clientX, e.clientY, (e.currentTarget as HTMLElement).getBoundingClientRect().left)
 }
 
 function onTouchstart (e: TouchEvent) {
   const touch = singleTouch(e)
-  touch && handleDown(touch.clientX, touch.clientY)
+  if (!touch) {
+    return
+  }
+  handleDown(touch.clientX, touch.clientY, (e.currentTarget as HTMLElement).getBoundingClientRect().left)
 }
 
 function handleMove (clientX: number, clientY: number) {
@@ -364,22 +407,56 @@ function onMouseupOrTouchend () {
   dragging.value = false
 }
 
-onMounted(() => {
+function bindGlobalListeners () {
+  if (listenersBound.value) {
+    return
+  }
   document.addEventListener('keydown', onKeydown)
   document.addEventListener('keyup', onKeyup)
   document.addEventListener('mousemove', onMousemove)
   document.addEventListener('touchmove', onTouchmove)
   document.addEventListener('mouseup', onMouseupOrTouchend)
   document.addEventListener('touchend', onMouseupOrTouchend)
-})
+  listenersBound.value = true
+}
 
-onUnmounted(() => { // Cleanup for HMR
+function unbindGlobalListeners () {
+  if (!listenersBound.value) {
+    return
+  }
   document.removeEventListener('keydown', onKeydown)
   document.removeEventListener('keyup', onKeyup)
   document.removeEventListener('mousemove', onMousemove)
   document.removeEventListener('touchmove', onTouchmove)
   document.removeEventListener('mouseup', onMouseupOrTouchend)
   document.removeEventListener('touchend', onMouseupOrTouchend)
+  listenersBound.value = false
+}
+
+watch(() => props.active, (active) => {
+  if (active === false) {
+    unbindGlobalListeners()
+    editing.value = false
+    showMenu.value = false
+    return
+  }
+  bindGlobalListeners()
+}, {
+  immediate: true
+})
+
+watch(() => [props.getTextarea, props.onCommit], () => {
+  hostMode.value = Boolean(props.getTextarea && props.onCommit)
+}, {
+  immediate: true
+})
+
+onMounted(() => {
+  hostMode.value = Boolean(props.getTextarea && props.onCommit)
+})
+
+onUnmounted(() => { // Cleanup for HMR
+  unbindGlobalListeners()
 })
 
 defineExpose({
@@ -400,38 +477,40 @@ defineExpose({
     @mousedown="onMousedown"
     @touchstart="onTouchstart"
   >
-    <n-text type="success">
-      {{ preEditHead }}
-    </n-text>&nbsp;
-    <n-text type="info">
-      {{ preEditBody }}
-    </n-text>&nbsp;
-    {{ preEditTail }}
-    <n-menu
-      v-show="menuOptions.length"
-      :options="menuOptions"
-      :mode="forceVertical || isMobile || xOverflow ? 'vertical' : 'horizontal'"
-      :value="highlighted"
-      @update:value="onClick"
-    />
-    <n-button
-      text
-      :disabled="prevDisabled"
-    >
-      <n-icon
-        :component="CaretLeft"
-        @click="onPageChange(true)"
+    <div ref="panelContent">
+      <n-text type="success">
+        {{ preEditHead }}
+      </n-text>&nbsp;
+      <n-text type="info">
+        {{ preEditBody }}
+      </n-text>&nbsp;
+      {{ preEditTail }}
+      <n-menu
+        v-show="menuOptions.length"
+        :options="menuOptions"
+        :mode="forceVertical || isMobile || xOverflow ? 'vertical' : 'horizontal'"
+        :value="highlighted"
+        @update:value="onClick"
       />
-    </n-button>
-    <n-button
-      text
-      :disabled="nextDisabled"
-    >
-      <n-icon
-        :component="CaretRight"
-        @click="onPageChange(false)"
-      />
-    </n-button>
+      <n-button
+        text
+        :disabled="prevDisabled"
+      >
+        <n-icon
+          :component="CaretLeft"
+          @click="onPageChange(true)"
+        />
+      </n-button>
+      <n-button
+        text
+        :disabled="nextDisabled"
+      >
+        <n-icon
+          :component="CaretRight"
+          @click="onPageChange(false)"
+        />
+      </n-button>
+    </div>
   </n-popover>
 </template>
 

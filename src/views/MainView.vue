@@ -86,6 +86,7 @@ const AsyncEditor = defineAsyncComponent(() => import('../components/MyEditor.vu
     <my-panel
       ref="panel"
       :debug-mode="simulator?.debugMode"
+      :get-textarea="getTextarea"
     />
     <my-appearance />
     <my-font />
