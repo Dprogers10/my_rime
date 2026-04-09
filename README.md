@@ -19,6 +19,8 @@ If you want to deploy schemas dynamically (online, like how you deploy in Deskto
 
 If you want to develop My RIME or know technical details, see [develop](doc/develop.md).
 
+If you want the minimal host-panel integration shape (for embedding into a host app's existing input flow), see [host integration](doc/host-integration.md).
+
 ## Self host
 Download latest [artifact](https://github.com/LibreService/my_rime/releases/download/latest/my-rime-dist.zip) built by GitHub Actions.
 
