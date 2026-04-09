@@ -2,6 +2,7 @@
 import { nextTick, ref } from 'vue'
 import { NButton, NCard, NSpace, NText } from 'naive-ui'
 import MyPanel from '../components/MyPanel.vue'
+import { init, setLoading } from '../control'
 
 const textareaRef = ref<HTMLTextAreaElement | null>(null)
 const panelOpen = ref<boolean>(false)
@@ -31,6 +32,9 @@ async function togglePanel () {
   if (!panelOpen.value) {
     return
   }
+  setLoading(true)
+  await init()
+  setLoading(false)
   nextTick(() => {
     textareaRef.value?.focus()
   })

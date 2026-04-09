@@ -9,8 +9,7 @@ This repo is still a standalone app, but now has a narrow seam for later integra
     - `active?: boolean`
     - `getTextarea: () => HTMLTextAreaElement | null`
     - `onCommit?: (committed: string) => void`
-  - `MyPanel` now initializes IME runtime directly (no dependency on `control.ts` for host mode).
-  - Standalone mode still passes `getTextarea` from `MainView`.
+  - Standalone mode now explicitly passes `getTextarea` from `MainView`.
   - When `onCommit` is provided, committed Hanzi is returned to host code instead of directly mutating the default standalone textarea.
   - Global document listeners are now attached only when `active !== false`, and cleaned up when inactive/unmounted.
   - Android Chromium workaround now uses the same textarea resolver path.
@@ -40,7 +39,7 @@ This repo is still a standalone app, but now has a narrow seam for later integra
   - `src/App.vue`
   - `src/views/MainView.vue`
   - `src/components/MyMenu.vue`, `MyBar.vue`, `MyAppearance.vue`, `MyFont.vue`, `MyDeployer.vue`, `MySimulator.vue`, `MyEditor.vue`
-- The host seam only touches the IME panel path (`MyPanel`) and does not depend on those full-page concerns.
+- The host seam only touches the IME panel path (`MyPanel`) and does not change those full-page concerns.
 
 ## Smallest integration seam for later host app
 
