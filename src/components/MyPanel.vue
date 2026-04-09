@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, toRefs, onMounted, onUnmounted, watch } from 'vue'
-import { NPopover, NMenu, MenuOption, NText, NButton, NIcon } from 'naive-ui'
+import { NPopover, NMenu, NText, NButton, NIcon } from 'naive-ui'
+import type { MenuOption } from 'naive-ui'
 import { CaretLeft, CaretRight } from '@vicons/fa'
 // @ts-ignore
 import getCaretCoordinates from 'textarea-caret'
@@ -8,27 +9,31 @@ import emojiRegex from 'emoji-regex'
 import {
   process,
   changePage,
-  selectCandidateOnCurrentPage
+  selectCandidateOnCurrentPage,
+  setIME,
+  setOption
 } from '../workerAPI'
-import {
-  text,
-  autoCopy,
-  forceVertical,
-  loading,
-  hideComment,
-  changeLanguage,
-  selectIME,
-  syncOptions
-} from '../control'
-import { isMobile, getTextarea } from '../util'
 
 const props = defineProps<{
   debugMode?: boolean
+  active?: boolean
+  schemaId?: string
+  getTextarea: () => HTMLTextAreaElement | null
+  onCommit?: (committed: string) => void
 }>()
 
 const {
   debugMode
 } = toRefs(props)
+
+const DEFAULT_SCHEMA_ID = 'luna_pinyin'
+const ASCII_MODE = 'ascii_mode'
+const FULL_SHAPE = 'full_shape'
+const EXTENDED_CHARSET = 'extended_charset'
+const ASCII_PUNCT = 'ascii_punct'
+const EMOJI_SUGGESTION = 'emoji_suggestion'
+const FORCE_VERTICAL = 'forceVertical'
+const AUTO_COPY = 'autoCopy'
 
 const mouseX = ref<number>(0)
 const mouseY = ref<number>(0)
@@ -47,17 +52,188 @@ const highlighted = ref<number>(0)
 const prevDisabled = ref<boolean>(true)
 const nextDisabled = ref<boolean>(false)
 
-// Call to librime is async so there's a delay from editing=true to showMenu=true
-const editing = ref<boolean>(false)
+const loading = ref<boolean>(false)
+const initialized = ref<boolean>(false)
 const showMenu = ref<boolean>(false)
 const xOverflow = ref<boolean>(false)
 const exclusiveShift = ref<boolean>(false)
+const panelContent = ref<HTMLDivElement | null>(null)
+const listenersBound = ref<boolean>(false)
+const hostMode = ref<boolean>(false)
+const hideComment = ref<boolean | 'emoji'>(false)
 
-async function debug (e: KeyboardEvent, rimeKey: string) {
-  editing.value = true
-  await input(rimeKey);
-  (e.target as HTMLElement).focus()
+const isEnglish = ref<boolean>(false)
+const isFullWidth = ref<boolean>(localStorage.getItem(FULL_SHAPE) === 'true')
+const isExtendedCharset = ref<boolean>(localStorage.getItem(EXTENDED_CHARSET) === 'true')
+const isEnglishPunctuation = ref<boolean>(localStorage.getItem(ASCII_PUNCT) === 'true')
+const enableEmoji = ref<boolean>(localStorage.getItem(EMOJI_SUGGESTION) !== 'false')
+const forceVertical = ref<boolean>(localStorage.getItem(FORCE_VERTICAL) === 'true')
+const autoCopy = ref<boolean>(localStorage.getItem(AUTO_COPY) === 'true')
+
+const basicOptionMap = {
+  [ASCII_MODE]: isEnglish,
+  [FULL_SHAPE]: isFullWidth,
+  [EXTENDED_CHARSET]: isExtendedCharset,
+  [ASCII_PUNCT]: isEnglishPunctuation,
+  [EMOJI_SUGGESTION]: enableEmoji
 }
+
+function resolveTextarea () {
+  return props.getTextarea()
+}
+
+async function applyOptions () {
+  for (const [option, box] of Object.entries(basicOptionMap)) {
+    if (option === ASCII_MODE) {
+      box.value = false
+    }
+    await setOption(option, box.value)
+  }
+}
+
+async function ensureInitialized (schemaId?: string) {
+  if (initialized.value) {
+    return
+  }
+  loading.value = true
+  await setIME(schemaId || props.schemaId || DEFAULT_SCHEMA_ID)
+  await applyOptions()
+  initialized.value = true
+  loading.value = false
+}
+
+async function selectSchema (schemaId?: string) {
+  const target = schemaId || props.schemaId || DEFAULT_SCHEMA_ID
+  loading.value = true
+  await setIME(target)
+  await applyOptions()
+  loading.value = false
+}
+
+async function changeLanguage () {
+  const next = !isEnglish.value
+  await setOption(ASCII_MODE, next)
+  isEnglish.value = next
+}
+
+const regex = emojiRegex()
+function isEmoji (c: string) {
+  regex.lastIndex = 0
+  return regex.test(c)
+}
+
+function insert (toInsert: string) {
+  const textarea = resolveTextarea()
+  if (!textarea) {
+    return
+  }
+  const source = textarea.value
+  const { selectionStart, selectionEnd } = textarea
+  const next = source.slice(0, selectionStart) + toInsert + source.slice(selectionEnd)
+  textarea.value = next
+  if (autoCopy.value) {
+    navigator.clipboard.writeText(next)
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  nextTick(() => {
+    textarea.selectionEnd = selectionStart + toInsert.length
+  })
+}
+
+function commitText (committed: string) {
+  if (!committed) {
+    return
+  }
+  if (props.onCommit) {
+    props.onCommit(committed)
+    return
+  }
+  insert(committed)
+}
+
+function isMobile () {
+  return window.matchMedia('(max-width: 640px)').matches
+}
+
+async function analyze (result: RIME_RESULT, rimeKey: string) {
+  const textarea = resolveTextarea()
+  if (!textarea) {
+    return
+  }
+  if (result.state === 0) { // COMMITTED
+    showMenu.value = false
+    dragged.value = false
+    commitText(result.committed)
+  } else if (result.state === 1) { // ACCEPTED
+    preEditHead.value = result.head
+    preEditBody.value = result.body
+    preEditTail.value = result.tail
+    highlighted.value = result.highlighted
+    menuOptions.value = result.candidates.map((candidate, i) => {
+      let label = `${result.selectLabels?.[i] || i + 1} ${candidate.text}`
+      if (candidate.comment && (hideComment.value === false || (hideComment.value === 'emoji' && !isEmoji(candidate.text)))) {
+        label += ' ' + candidate.comment
+      }
+      return { label, key: i }
+    })
+    prevDisabled.value = result.page === 0
+    nextDisabled.value = result.isLastPage
+    if (!showMenu.value) {
+      showMenu.value = true
+      xOverflow.value = false
+    }
+    nextTick(() => {
+      const panelWidth = panelContent.value?.getBoundingClientRect().width || 0
+      if (panelWidth > textarea.getBoundingClientRect().width) {
+        xOverflow.value = true
+      }
+    })
+    if (result.committed) {
+      commitText(result.committed)
+    }
+  } else { // REJECTED, UNHANDLED
+    showMenu.value = false
+    if (result.state === 2 && result.updatedSchema) {
+      await selectSchema(result.updatedSchema.split('/')[0])
+    }
+    if (result.state === 3 && isPrintable(rimeKey)) {
+      insert(rimeKey)
+    }
+  }
+  textarea.focus()
+}
+
+async function input (rimeKey: string) {
+  const result = await process(rimeKey)
+  return analyze(result, rimeKey)
+}
+
+// begin: code specific to Android Chromium
+let androidChromium = false
+let acStart = 0
+let acEnd = 0
+let acText = ''
+function onInput (e: Event) {
+  if (!androidChromium) {
+    return
+  }
+  const textarea = resolveTextarea()
+  if (!textarea || e.target !== textarea) {
+    return
+  }
+  androidChromium = false
+  const acNewText = textarea.value
+  if (acText.length + 1 === acNewText.length &&
+      acText.substring(0, acStart) === acNewText.substring(0, acStart) &&
+      acText.substring(acEnd) === acNewText.substring(acEnd + 1)) {
+    textarea.value = acText
+    nextTick(() => {
+      textarea.selectionEnd = acStart
+      input(acNewText[acStart])
+    })
+  }
+}
+// end: code specific to Android Chromium
 
 const RIME_KEY_MAP: {[key: string]: string | undefined} = {
   Escape: 'Escape',
@@ -116,114 +292,28 @@ function isPrintable (key: string) {
   return /^[a-z0-9!"#$%&'()*+,./:;<=>?@[\] ^_`{|}~\\-]$/i.test(key)
 }
 
-const regex = emojiRegex()
-function isEmoji (c: string) {
-  regex.lastIndex = 0
-  return regex.test(c)
+async function debug (e: KeyboardEvent, rimeKey: string) {
+  await ensureInitialized(props.schemaId)
+  await input(rimeKey);
+  (e.target as HTMLElement).focus()
 }
 
-function insert (toInsert: string) {
-  const textarea = getTextarea()
-  const { selectionStart, selectionEnd } = textarea
-  text.value = text.value.slice(0, selectionStart) + toInsert + text.value.slice(selectionEnd)
-  if (autoCopy.value) {
-    navigator.clipboard.writeText(text.value)
-  }
-  nextTick(() => {
-    textarea.selectionEnd = selectionStart + toInsert.length
-  })
-}
-
-async function analyze (result: RIME_RESULT, rimeKey: string) {
-  const textarea = getTextarea()
-  if (!('updatedSchema' in result) && result.updatedOptions) {
-    syncOptions(result.updatedOptions)
-  }
-  if (result.state === 0) { // COMMITTED
-    editing.value = false
-    showMenu.value = false
-    dragged.value = false
-    insert(result.committed)
-  } else if (result.state === 1) { // ACCEPTED
-    preEditHead.value = result.head
-    preEditBody.value = result.body
-    preEditTail.value = result.tail
-    highlighted.value = result.highlighted
-    menuOptions.value = result.candidates.map((candidate, i) => {
-      let label = `${result.selectLabels?.[i] || i + 1} ${candidate.text}`
-      if (candidate.comment && (hideComment.value === false || (hideComment.value === 'emoji' && !isEmoji(candidate.text)))) {
-        label += ' ' + candidate.comment
-      }
-      return { label, key: i }
-    })
-    prevDisabled.value = result.page === 0
-    nextDisabled.value = result.isLastPage
-    if (!showMenu.value) {
-      showMenu.value = true
-      xOverflow.value = false
-    }
-    nextTick(() => {
-      const panelWidth = document.querySelector('.n-popover')!.getBoundingClientRect().width
-      if (panelWidth > textarea.getBoundingClientRect().width) {
-        xOverflow.value = true
-      }
-    })
-    if (result.committed) {
-      insert(result.committed)
-    }
-  } else { // REJECTED, UNHANDLED
-    editing.value = false
-    showMenu.value = false
-    if (result.state === 2 && result.updatedSchema) {
-      await selectIME(result.updatedSchema.split('/')[0])
-    }
-    if (result.state === 3 && isPrintable(rimeKey)) {
-      insert(rimeKey)
-    }
-  }
-  textarea.focus()
-}
-
-async function input (rimeKey: string) {
-  const result = await process(rimeKey)
-  return analyze(result, rimeKey)
-}
-
-// begin: code specific to Android Chromium
-let androidChromium = false
-let acStart = 0
-let acEnd = 0
-
-watch(text, (acNewText, acText) => {
-  if (!androidChromium) {
-    return
-  }
-  androidChromium = false
-  if (acText.length + 1 === acNewText.length &&
-      acText.substring(0, acStart) === acNewText.substring(0, acStart) &&
-      acText.substring(acEnd) === acNewText.substring(acEnd + 1)) {
-    const textarea = getTextarea()
-    text.value = acText
-    nextTick(() => {
-      editing.value = true
-      textarea.selectionEnd = acStart
-      input(acNewText[acStart])
-    })
-  }
-})
-// end: code specific to Android Chromium
-
-function onKeydown (e: KeyboardEvent) {
-  if (debugMode.value || loading.value) {
+async function onKeydown (e: KeyboardEvent) {
+  if (props.active === false || debugMode.value || loading.value) {
     return
   }
   const { code, key } = e
-  const textarea = getTextarea()
+  const textarea = resolveTextarea()
+  if (!textarea) {
+    return
+  }
+  await ensureInitialized(props.schemaId)
   // begin: code specific to Android Chromium
   if (key === 'Unidentified') {
     androidChromium = true
     acStart = textarea.selectionStart
     acEnd = textarea.selectionEnd
+    acText = textarea.value
     return
   }
   // end: code specific to Android Chromium
@@ -241,13 +331,10 @@ function onKeydown (e: KeyboardEvent) {
   const hasShift = e.getModifierState('Shift')
   const isShortcut = hasControl || hasMeta || hasAlt || (hasShift && !isPrintableKey)
 
-  // In edit mode, rime handles every keydown;
-  // In non-edit mode, only when the textarea is focused and a printable key is down (w/o modifier) will activate rime.
-  if (!editing.value) {
+  if (!showMenu.value) {
     if (document.activeElement !== textarea || (!isPrintableKey && key !== 'F4')) {
       return
     }
-    // Don't send Control+x, Meta+x, Alt+x to librime, but allow them with Shift
     if (isShortcut && !hasShift && !(hasControl && CONTROL_ALLOWLIST.includes(key))) {
       return
     }
@@ -287,15 +374,14 @@ function onKeydown (e: KeyboardEvent) {
     const box = textarea.getBoundingClientRect()
     const caret: { top: number, left: number, height: number } = getCaretCoordinates(textarea, textarea.selectionStart)
     x.value = box.x + caret.left
-    y.value = isMobile.value ? 8 : box.y + caret.top + caret.height - textarea.scrollTop
+    y.value = isMobile() ? 8 : box.y + caret.top + caret.height - textarea.scrollTop
   }
-  editing.value = true
   e.preventDefault()
   input(rimeKey)
 }
 
 function onKeyup (e: KeyboardEvent) {
-  if (debugMode.value || loading.value) {
+  if (props.active === false || debugMode.value || loading.value) {
     return
   }
   const { key } = e
@@ -303,7 +389,7 @@ function onKeyup (e: KeyboardEvent) {
     changeLanguage()
   }
   exclusiveShift.value = false
-  if (editing.value) {
+  if (showMenu.value) {
     input(`{Release+${RIME_KEY_MAP[key] || key}}`)
   }
 }
@@ -322,22 +408,23 @@ function singleTouch (e: TouchEvent) {
   return e.touches.length === 1 ? e.touches[0] : undefined
 }
 
-function handleDown (clientX: number, clientY: number) {
+function handleDown (clientX: number, clientY: number, panelLeft: number) {
   mouseX.value = clientX
   mouseY.value = clientY
-  // As flip is turned on, update x to actual position to avoid layout shift on click
-  const panel = document.querySelector('.n-popover')!
-  x.value = panel.getBoundingClientRect().left
+  x.value = panelLeft
   dragging.value = true
 }
 
 function onMousedown (e: MouseEvent) {
-  handleDown(e.clientX, e.clientY)
+  handleDown(e.clientX, e.clientY, (e.currentTarget as HTMLElement).getBoundingClientRect().left)
 }
 
 function onTouchstart (e: TouchEvent) {
   const touch = singleTouch(e)
-  touch && handleDown(touch.clientX, touch.clientY)
+  if (!touch) {
+    return
+  }
+  handleDown(touch.clientX, touch.clientY, (e.currentTarget as HTMLElement).getBoundingClientRect().left)
 }
 
 function handleMove (clientX: number, clientY: number) {
@@ -364,22 +451,65 @@ function onMouseupOrTouchend () {
   dragging.value = false
 }
 
-onMounted(() => {
+function bindGlobalListeners () {
+  if (listenersBound.value) {
+    return
+  }
   document.addEventListener('keydown', onKeydown)
   document.addEventListener('keyup', onKeyup)
   document.addEventListener('mousemove', onMousemove)
   document.addEventListener('touchmove', onTouchmove)
   document.addEventListener('mouseup', onMouseupOrTouchend)
   document.addEventListener('touchend', onMouseupOrTouchend)
-})
+  document.addEventListener('input', onInput, true)
+  listenersBound.value = true
+}
 
-onUnmounted(() => { // Cleanup for HMR
+function unbindGlobalListeners () {
+  if (!listenersBound.value) {
+    return
+  }
   document.removeEventListener('keydown', onKeydown)
   document.removeEventListener('keyup', onKeyup)
   document.removeEventListener('mousemove', onMousemove)
   document.removeEventListener('touchmove', onTouchmove)
   document.removeEventListener('mouseup', onMouseupOrTouchend)
   document.removeEventListener('touchend', onMouseupOrTouchend)
+  document.removeEventListener('input', onInput, true)
+  listenersBound.value = false
+}
+
+watch(() => props.active, async (active) => {
+  if (active === false) {
+    unbindGlobalListeners()
+    showMenu.value = false
+    return
+  }
+  await ensureInitialized(props.schemaId)
+  bindGlobalListeners()
+}, {
+  immediate: true
+})
+
+watch(() => props.schemaId, (schemaId, oldSchemaId) => {
+  if (!schemaId || schemaId === oldSchemaId || !initialized.value) {
+    return
+  }
+  selectSchema(schemaId)
+})
+
+watch(() => [props.getTextarea, props.onCommit], () => {
+  hostMode.value = Boolean(props.getTextarea && props.onCommit)
+}, {
+  immediate: true
+})
+
+onMounted(() => {
+  hostMode.value = Boolean(props.getTextarea && props.onCommit)
+})
+
+onUnmounted(() => {
+  unbindGlobalListeners()
 })
 
 defineExpose({
@@ -400,38 +530,40 @@ defineExpose({
     @mousedown="onMousedown"
     @touchstart="onTouchstart"
   >
-    <n-text type="success">
-      {{ preEditHead }}
-    </n-text>&nbsp;
-    <n-text type="info">
-      {{ preEditBody }}
-    </n-text>&nbsp;
-    {{ preEditTail }}
-    <n-menu
-      v-show="menuOptions.length"
-      :options="menuOptions"
-      :mode="forceVertical || isMobile || xOverflow ? 'vertical' : 'horizontal'"
-      :value="highlighted"
-      @update:value="onClick"
-    />
-    <n-button
-      text
-      :disabled="prevDisabled"
-    >
-      <n-icon
-        :component="CaretLeft"
-        @click="onPageChange(true)"
+    <div ref="panelContent">
+      <n-text type="success">
+        {{ preEditHead }}
+      </n-text>&nbsp;
+      <n-text type="info">
+        {{ preEditBody }}
+      </n-text>&nbsp;
+      {{ preEditTail }}
+      <n-menu
+        v-show="menuOptions.length"
+        :options="menuOptions"
+        :mode="forceVertical || isMobile() || xOverflow ? 'vertical' : 'horizontal'"
+        :value="highlighted"
+        @update:value="onClick"
       />
-    </n-button>
-    <n-button
-      text
-      :disabled="nextDisabled"
-    >
-      <n-icon
-        :component="CaretRight"
-        @click="onPageChange(false)"
-      />
-    </n-button>
+      <n-button
+        text
+        :disabled="prevDisabled"
+      >
+        <n-icon
+          :component="CaretLeft"
+          @click="onPageChange(true)"
+        />
+      </n-button>
+      <n-button
+        text
+        :disabled="nextDisabled"
+      >
+        <n-icon
+          :component="CaretRight"
+          @click="onPageChange(false)"
+        />
+      </n-button>
+    </div>
   </n-popover>
 </template>
 
